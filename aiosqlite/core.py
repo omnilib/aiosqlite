@@ -58,21 +58,30 @@ def _connection_worker_thread(tx: _TxQueue):
 
         future, function = tx.get()
 
+        LOG.debug("executing %s", function)
+        callback: Callable[[asyncio.Future, Any], None]
         try:
-            LOG.debug("executing %s", function)
             result = function()
-
-            if future:
-                future.get_loop().call_soon_threadsafe(set_result, future, result)
-            LOG.debug("operation %s completed", function)
-
-            if result is _STOP_RUNNING_SENTINEL:
-                break
-
         except BaseException as e:  # noqa B036
             LOG.debug("returning exception %s", e)
-            if future:
-                future.get_loop().call_soon_threadsafe(set_exception, future, e)
+            callback = set_exception
+            result = e
+        else:
+            LOG.debug("operation %s completed", function)
+            callback = set_result
+
+        if future is not None:
+            loop = future.get_loop()
+            try:
+                loop.call_soon_threadsafe(callback, future, result)
+            except RuntimeError:
+                # The caller's loop can close while the underlying SQLite
+                # operation is running. Other loops still share this worker.
+                if not loop.is_closed():
+                    raise
+
+        if result is _STOP_RUNNING_SENTINEL:
+            break
 
 
 class Connection:
