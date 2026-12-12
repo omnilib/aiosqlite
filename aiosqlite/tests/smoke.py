@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from sqlite3 import OperationalError
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 from unittest import IsolatedAsyncioTestCase, SkipTest
 from unittest.mock import patch
 
@@ -522,6 +522,52 @@ class SmokeTest(IsolatedAsyncioTestCase):
     async def test_stop_without_close(self):
         db = await aiosqlite.connect(":memory:")
         await db.stop()
+
+    def test_worker_survives_query_loop_closing(self):
+        def check_query(query_fails):
+            db = aiosqlite.connect(":memory:")
+            query_started = Event()
+            resume_query = Event()
+
+            def wait_in_sqlite():
+                query_started.set()
+                if not resume_query.wait(5):
+                    raise RuntimeError("query was not released")
+                if query_fails:
+                    raise ValueError("query failed")
+                return 1
+
+            async def cancel_query():
+                await db
+                await db.create_function("wait_in_sqlite", 0, wait_in_sqlite)
+                task = asyncio.create_task(
+                    db.execute_fetchall("select wait_in_sqlite()")
+                )
+                self.assertTrue(await asyncio.to_thread(query_started.wait, 3))
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+            async def query_again():
+                rows = await asyncio.wait_for(
+                    db.execute_fetchall("select 42"), timeout=2
+                )
+                self.assertEqual(rows, [(42,)])
+                await db.close()
+
+            try:
+                asyncio.run(cancel_query())
+                resume_query.set()
+                asyncio.run(query_again())
+            finally:
+                resume_query.set()
+                if db._thread.is_alive():
+                    db.stop()
+                    db._thread.join(timeout=3)
+
+        for query_fails in (False, True):
+            with self.subTest(query_fails=query_fails):
+                check_query(query_fails)
 
     def test_stop_after_event_loop_closed(self):
         db = None
