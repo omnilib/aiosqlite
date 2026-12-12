@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from sqlite3 import OperationalError
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 from unittest import IsolatedAsyncioTestCase, SkipTest
 from unittest.mock import patch
 
@@ -425,6 +425,76 @@ class SmokeTest(IsolatedAsyncioTestCase):
                     "COMMIT;",
                 ],
             )
+
+    def _gated_iterdump_connection(self):
+        # A connection whose native dump holds on its second line until
+        # released, so a test can abandon the iterator while the worker
+        # is mid-dump and then check how far the worker got. Events
+        # enforce the ordering; no sleeps or large data are needed.
+        requested = []
+        producer_held = Event()
+        release = Event()
+
+        class GatedConnection(sqlite3.Connection):
+            def iterdump(self, *args, **kwargs):
+                for i, line in enumerate(super().iterdump(*args, **kwargs), start=1):
+                    requested.append(i)
+                    if i == 2:
+                        producer_held.set()
+                        release.wait(timeout=10)
+                    yield line
+
+        return GatedConnection, requested, producer_held, release
+
+    async def _setup_gated_dump(self, factory):
+        db = await aiosqlite.connect(":memory:", factory=factory)
+        await db.execute("create table foo (i integer)")
+        await db.executemany("insert into foo values (?)", [(1,), (2,)])
+        await db.commit()
+        return db
+
+    async def test_iterdump_close_stops_production(self):
+        factory, requested, producer_held, release = self._gated_iterdump_connection()
+        db = await self._setup_gated_dump(factory)
+        try:
+            it = db.iterdump()
+            self.assertEqual(await it.__anext__(), "BEGIN TRANSACTION;")
+            self.assertTrue(await asyncio.to_thread(producer_held.wait, 10))
+            await it.aclose()
+            release.set()
+            # Queued behind the dump worker, so this only returns once
+            # the worker has stopped.
+            self.assertEqual(await db.execute_fetchall("SELECT 1"), [(1,)])
+            self.assertEqual(requested, [1, 2])
+        finally:
+            release.set()
+            await db.close()
+
+    async def test_iterdump_cancel_stops_production(self):
+        factory, requested, producer_held, release = self._gated_iterdump_connection()
+        db = await self._setup_gated_dump(factory)
+        try:
+            got = []
+            consumed = asyncio.Event()
+
+            async def consume():
+                async for line in db.iterdump():
+                    got.append(line)
+                    consumed.set()
+
+            task = asyncio.create_task(consume())
+            self.assertTrue(await asyncio.to_thread(producer_held.wait, 10))
+            await asyncio.wait_for(consumed.wait(), timeout=10)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            release.set()
+            self.assertEqual(await db.execute_fetchall("SELECT 1"), [(1,)])
+            self.assertEqual(got, ["BEGIN TRANSACTION;"])
+            self.assertEqual(requested, [1, 2])
+        finally:
+            release.set()
+            await db.close()
 
     async def test_cursor_on_closed_connection(self):
         db = await aiosqlite.connect(self.db)

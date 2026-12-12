@@ -8,6 +8,7 @@ Core implementation of aiosqlite proxies
 import asyncio
 import logging
 import sqlite3
+import threading
 from collections.abc import AsyncIterator, Generator, Iterable
 from functools import partial
 from pathlib import Path
@@ -382,10 +383,13 @@ class Connection:
 
         """
         dump_queue: Queue = Queue()
+        stop_event = threading.Event()
 
         def dumper():
             try:
                 for line in self._conn.iterdump():
+                    if stop_event.is_set():
+                        break
                     dump_queue.put_nowait(line)
                 dump_queue.put_nowait(None)
 
@@ -397,21 +401,46 @@ class Connection:
         fut = self._execute(dumper)
         task = asyncio.ensure_future(fut)
 
-        while True:
-            try:
-                line: Optional[str] = dump_queue.get_nowait()
-                if line is None:
-                    break
-                yield line
+        def _consume_dumper_result(done_task: asyncio.Task) -> None:
+            # The consumer may walk away before the worker finishes;
+            # mark any worker failure retrieved so it is not reported
+            # again as an unretrieved task exception. The worker thread
+            # already logged the failure itself.
+            if not done_task.cancelled():
+                done_task.exception()
 
-            except Empty:
-                if task.done():
-                    LOG.warning("iterdump completed unexpectedly")
-                    break
+        task.add_done_callback(_consume_dumper_result)
+        completed = False
 
-                await asyncio.sleep(0.01)
+        try:
+            while True:
+                try:
+                    line: Optional[str] = dump_queue.get_nowait()
+                    if line is None:
+                        completed = True
+                        break
+                    yield line
 
-        await task
+                except Empty:
+                    if task.done():
+                        LOG.warning("iterdump completed unexpectedly")
+                        completed = True
+                        break
+
+                    await asyncio.sleep(0.01)
+
+        finally:
+            # The consumer is gone (iterator exhausted, closed, or its
+            # task was cancelled). Tell the worker to stop producing
+            # dump lines at the next line boundary. The in-flight
+            # SQLite call is never interrupted; the worker notices
+            # the signal once that call returns, so closing the
+            # iterator does not wait on the worker here. Any query
+            # queued afterwards still runs after the worker stops,
+            # which is at most one more line away.
+            stop_event.set()
+            if completed:
+                await task
 
     async def backup(
         self,
